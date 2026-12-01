@@ -70,6 +70,22 @@ def us_phone(raw):
     return "+" + digits
 
 
+def service_area(c, plan, counties):
+    """The counties (FIPS) and ZIPs a plan covers; Statewide gets every county, pilots have no county limit.
+    Raises ValueError with a message for the customer."""
+    if plan == "statewide":
+        counties = [f for (f,) in c.execute("SELECT fips FROM county")]
+    else:
+        limit = PLANS[plan][2] if plan in PLANS else None
+        if not counties or (limit and len(counties) > limit):
+            raise ValueError(f"The {PLANS[plan][0]} plan covers 1 to {limit} counties." if limit else "Pick at least one county.")
+    zips = c.execute("SELECT array_agg(zip ORDER BY zip) FROM zip_area WHERE county_fips && %s::text[]",
+                     (counties,)).fetchone()[0]
+    if not zips:
+        raise ValueError("Those counties have no ZIPs loaded yet.")
+    return sorted(counties), zips
+
+
 @app.post("/signup")
 def signup(name: str = Form(...), email: str = Form(...), plan: str = Form(...), phone: str = Form(""),
            counties: list[str] = Form([]), consent: str = Form(...)):
@@ -77,21 +93,16 @@ def signup(name: str = Form(...), email: str = Form(...), plan: str = Form(...),
         return RedirectResponse(f"/signup?error={requests.utils.quote(msg)}", status_code=303)
     if plan not in PLANS:
         return back("Pick a plan.")
-    limit = PLANS[plan][2]
-    if limit and not 1 <= len(counties) <= limit:
-        return back(f"The {PLANS[plan][0]} plan covers 1 to {limit} counties.")
     try:
         phone = us_phone(phone)
+        with db() as c:
+            counties, zips = service_area(c, plan, counties)
     except ValueError as e:
         return back(str(e))
     with db() as c:
-        zips = c.execute("SELECT array_agg(zip ORDER BY zip) FROM zip_area WHERE %s OR county_fips && %s::text[]",
-                         (limit is None, counties)).fetchone()[0]
-        if not zips:
-            return back("Those counties have no ZIPs loaded yet.")
-        cust, token = c.execute("""INSERT INTO customer (name, email, phone, zips, plan, active)
-                                   VALUES (%s, %s, %s, %s, %s, false) RETURNING id, token""",
-                                (name.strip(), email.strip(), phone, zips, plan)).fetchone()
+        cust, token = c.execute("""INSERT INTO customer (name, email, phone, counties, zips, plan, active)
+                                   VALUES (%s, %s, %s, %s, %s, %s, false) RETURNING id, token""",
+                                (name.strip(), email.strip(), phone, counties, zips, plan)).fetchone()
         if os.environ.get("DEV_NO_BILLING") == "1":  # local development only: skip Stripe
             c.execute("UPDATE customer SET active = true WHERE id = %s", (cust,))
             return RedirectResponse(f"/c/{token}", status_code=303)
@@ -146,7 +157,7 @@ def customer_or_404(c, token):
 
 
 @app.get("/c/{token}")
-def dashboard(token: str):
+def dashboard(token: str, saved: int = 0):
     with db() as c:
         _, name, zips, active, hail, wind = customer_or_404(c, token)
         events = c.execute("""
@@ -160,11 +171,81 @@ def dashboard(token: str):
         f"<td class='n'>{fmt(w, ' mph', 0)}</td><td class='n'>{b:,}</td><td class='n'>{n}</td></tr>"
         for ev, t, h, w, b, n in events)
     status = "" if active else "<p class='err'>Alerts are off: your subscription is not active.</p>"
+    if saved:
+        status += "<p role='status'>Settings saved.</p>"
     return page(f"{name} storm history", f"""<h1>{escape(name)}</h1>{status}
-<p>Watching {len(zips)} ZIPs. Alerts for hail of {hail:g} in or more, or wind of {wind:g} mph or more.</p>
+<p>Watching {len(zips)} ZIPs. Alerts for hail of {hail:g} in or more, or wind of {wind:g} mph or more.
+<a href='/c/{token}/settings'>Change settings</a></p>
 <h2>Storms in your area, last 12 months</h2>
 <table><tr><th>Storm</th><th class='n'>Max hail</th><th class='n'>Max wind</th><th class='n'>Buildings hit by 1 in+ hail</th><th class='n'>Your ZIPs hit</th></tr>
 {rows or "<tr><td colspan='5'>No storms yet.</td></tr>"}</table>""")
+
+
+HOURS = [(None, "Off")] + [(h, f"{h % 12 or 12} {'AM' if h < 12 else 'PM'}") for h in range(24)]
+
+
+def options(choices, current):
+    return "".join(f"<option value='{'' if v is None else v}' {'selected' if v == current else ''}>{escape(str(label))}</option>"
+                   for v, label in choices)
+
+
+# Anyone with the dashboard link can change these, so the page never shows or changes billing or email.
+@app.get("/c/{token}/settings")
+def settings_form(token: str, error: str = ""):
+    with db() as c:
+        cust = c.execute("""SELECT name, plan, counties, phone, min_hail_in, min_wind_mph, min_buildings, quiet_start, quiet_end
+                            FROM customer WHERE token = %s""", (token,)).fetchone()
+        if not cust:
+            raise HTTPException(404)
+        name, plan, chosen, phone, hail, wind, bldgs, q0, q1 = cust
+        counties = c.execute("SELECT fips, name FROM county ORDER BY name").fetchall()
+    limit = PLANS.get(plan, (None, None, None))[2]
+    county_field = ("<p>Your plan covers all of Arkansas.</p>" if plan == "statewide" else
+                    f"<label for='counties'>Counties{f' (up to {limit})' if limit else ''}</label>"
+                    f"<select id='counties' name='counties' multiple size='12'>"
+                    + "".join(f"<option value='{f}' {'selected' if f in chosen else ''}>{escape(n)}</option>" for f, n in counties)
+                    + "</select>")
+    err = f"<p class='err' role='alert'>{escape(error)}</p>" if error else ""
+    return page("Alert settings", f"""<p><a href='/c/{token}'>&larr; Storm history</a></p><h1>Alert settings for {escape(name)}</h1>{err}
+<form method='post'>{county_field}
+<label for='phone'>Mobile number for text alerts (leave empty for email only)</label>
+<input id='phone' name='phone' type='tel' value='{escape(phone or "")}'>
+<label for='min_hail'>Alert me for hail of at least</label>
+<select id='min_hail' name='min_hail'>{options([(v, f"{v} in") for v in (0.75, 1.0, 1.25, 1.5, 1.75, 2.0)], hail)}</select>
+<label for='min_wind'>or wind gusts of at least</label>
+<select id='min_wind' name='min_wind'>{options([(v, f"{v:g} mph") for v in (50.0, 58.0, 60.0, 70.0, 80.0)], wind)}</select>
+<label for='min_buildings'>Only if at least this many buildings in my area are hit</label>
+<input id='min_buildings' name='min_buildings' type='number' min='0' max='100000' value='{bldgs}'>
+<fieldset><legend>No texts between (Arkansas time; email still arrives)</legend>
+<label for='quiet_start'>From</label><select id='quiet_start' name='quiet_start'>{options(HOURS, q0)}</select>
+<label for='quiet_end'>Until</label><select id='quiet_end' name='quiet_end'>{options(HOURS, q1)}</select></fieldset>
+<p><button>Save</button></p></form>""")
+
+
+@app.post("/c/{token}/settings")
+def settings_save(token: str, phone: str = Form(""), counties: list[str] = Form([]), min_hail: float = Form(...),
+                  min_wind: float = Form(...), min_buildings: int = Form(...), quiet_start: str = Form(""),
+                  quiet_end: str = Form("")):
+    def back(msg):
+        return RedirectResponse(f"/c/{token}/settings?error={requests.utils.quote(msg)}", status_code=303)
+    try:
+        phone = us_phone(phone)
+        q0, q1 = (int(v) if v else None for v in (quiet_start, quiet_end))
+        if (q0 is None) != (q1 is None) or not all(v is None or 0 <= v <= 23 for v in (q0, q1)):
+            raise ValueError("Pick both quiet-hours times, or neither.")
+        if not (0.5 <= min_hail <= 4 and 30 <= min_wind <= 150 and 0 <= min_buildings <= 100000):
+            raise ValueError("Those thresholds are out of range.")
+        with db() as c:
+            plan = c.execute("SELECT plan FROM customer WHERE token = %s", (token,)).fetchone()
+            if not plan:
+                raise HTTPException(404)
+            counties, zips = service_area(c, plan[0], counties)
+            c.execute("""UPDATE customer SET phone = %s, counties = %s, zips = %s, min_hail_in = %s, min_wind_mph = %s,
+                                min_buildings = %s, quiet_start = %s, quiet_end = %s WHERE token = %s""",
+                      (phone, counties, zips, min_hail, min_wind, min_buildings, q0, q1, token))
+    except ValueError as e:
+        return back(str(e))
+    return RedirectResponse(f"/c/{token}?saved=1", status_code=303)
 
 
 def fmt(v, unit, digits=2):

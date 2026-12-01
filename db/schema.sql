@@ -134,3 +134,8 @@ ALTER TABLE customer ADD COLUMN IF NOT EXISTS token text NOT NULL UNIQUE DEFAULT
 ALTER TABLE customer ADD COLUMN IF NOT EXISTS plan text;
 ALTER TABLE customer ADD COLUMN IF NOT EXISTS stripe_customer_id text;
 ALTER TABLE customer ADD COLUMN IF NOT EXISTS stripe_subscription_id text UNIQUE;
+
+-- Phase 5: settings page and pilots.
+ALTER TABLE customer ADD COLUMN IF NOT EXISTS counties text[] NOT NULL DEFAULT '{}';  -- what the settings page shows; zips derive from it
+ALTER TABLE customer ADD COLUMN IF NOT EXISTS quiet_start int CHECK (quiet_start BETWEEN 0 AND 23);  -- no texts from this hour (Central)
+ALTER TABLE customer ADD COLUMN IF NOT EXISTS quiet_end int CHECK (quiet_end BETWEEN 0 AND 23);      -- ...until this hour
