@@ -89,3 +89,22 @@ To send for real, set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `F
 Each customer's dashboard is a private link (`token`), and every summary alert links to its storm page. Anyone holding the link can view it, so it carries no billing or contact details.
 
 Settings: `BASE_URL`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and one Stripe price per plan: `STRIPE_PRICE_LOCAL`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_STATEWIDE`. In Stripe, point a webhook at `<BASE_URL>/stripe/webhook` for `checkout.session.completed` and `customer.subscription.deleted`. For local testing without Stripe, set `DEV_NO_BILLING=1`.
+
+## Phase 5: pilot readiness
+
+| What | Where |
+| --- | --- |
+| Deploy the whole thing: database, schema upgrade, web app, and the live pipeline every 2 minutes | `Dockerfile`, `docker-compose.yml`, `.env.example` |
+| Contractors change counties (within their plan), mobile number, hail/wind/building thresholds and text quiet hours | `/c/<token>/settings` |
+| Quiet hours: texts are held overnight and sent once quiet hours end; email always goes out | `storm/alerts.py` |
+| Free pilot accounts without Stripe | `python -m storm add-pilot` |
+
+### Run on a server
+
+```sh
+cp .env.example .env    # fill in passwords and keys
+docker compose --profile app up -d --build
+docker compose --profile app run --rm web python -m storm add-pilot "Acme Roofing" owner@acme.example --phone 5015551234 --counties Pulaski,Saline
+```
+
+The web app listens on `127.0.0.1:8000`: put an HTTPS proxy such as Caddy in front of it at `BASE_URL`. Load the Arkansas reference data once with `scripts/load_reference.sh` (see phase 1) against the same database. `docker compose up -d db` still starts only the database for local development.

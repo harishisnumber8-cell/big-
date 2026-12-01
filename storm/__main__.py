@@ -2,6 +2,8 @@
   python -m storm replay 2025-04-02 [--skip-reports]   load a past UTC day and build its storm events
   python -m storm live                                 ingest the latest data, build events, send alerts (run every 2-5 min)
   python -m storm alerts                               send any alerts that are due
+  python -m storm add-pilot "Acme Roofing" owner@acme.example --phone 5015551234 --counties Pulaski,Saline
+                                                       free pilot account (no Stripe); prints its dashboard link
 """
 import argparse
 import os
@@ -20,6 +22,11 @@ def main():
     rp.add_argument("--skip-reports", action="store_true", help="radar only, for networks that block IEM")
     sub.add_parser("live")
     sub.add_parser("alerts")
+    pp = sub.add_parser("add-pilot")
+    pp.add_argument("name")
+    pp.add_argument("email")
+    pp.add_argument("--phone", default="")
+    pp.add_argument("--counties", required=True, help="comma-separated county names, e.g. Pulaski,Saline")
     args = ap.parse_args()
 
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
@@ -35,6 +42,8 @@ def main():
             if not args.skip_reports:
                 reports.store_reports(conn, reports.parse_lsr(reports.fetch_lsr(start, end)))
             events.build(conn, end + events.CLOSE_AFTER + timedelta(hours=1))
+        elif args.cmd == "add-pilot":
+            print(add_pilot(conn, args.name, args.email, args.phone, args.counties.split(",")))
         elif args.cmd == "alerts":
             print(alerts.run(conn), "alerts due")
         else:
@@ -45,6 +54,19 @@ def main():
             reports.store_alerts(conn, reports.parse_alerts(reports.fetch_alerts()))
             events.build(conn, now)
             alerts.run(conn)
+
+
+def add_pilot(conn, name, email, phone, county_names):
+    from storm.web import base_url, service_area, us_phone
+    names = [n.strip().lower().removesuffix(" county") for n in county_names if n.strip()]
+    found = dict(conn.execute("SELECT lower(name), fips FROM county WHERE lower(name) = ANY(%s)", (names,)).fetchall())
+    if missing := [n for n in names if n not in found]:
+        raise SystemExit(f"Unknown counties: {', '.join(missing)}")
+    counties, zips = service_area(conn, "pilot", list(found.values()))
+    token = conn.execute("""INSERT INTO customer (name, email, phone, counties, zips, plan, active)
+                            VALUES (%s, %s, %s, %s, %s, 'pilot', true) RETURNING token""",
+                         (name, email, us_phone(phone), counties, zips)).fetchone()[0]
+    return f"{base_url()}/c/{token}"
 
 
 if __name__ == "__main__":
